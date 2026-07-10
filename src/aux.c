@@ -1,14 +1,18 @@
 #include "aux.h"
 #include "defs.h"
-#include <crypt.h>
 #include <ctype.h>
 #include <errno.h>
 #include <pwd.h>
-#include <shadow.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <crypt.h>
+#include <shadow.h>
+#elif defined(__APPLE__)
+/* crypt(3) lives in unistd.h on macOS; no shadow.h */
+#endif
 
 extern char debug;
 
@@ -61,8 +65,10 @@ int invalid_path(char *p) {
                 return 1;
         }
 
-        /* Block dangerous characters that can be used for traversal or injection */
-        if (strchr(p, '\\') || strchr(p, '\0') || strchr(p, '%')) {
+        /* Block dangerous characters that can be used for traversal or injection.
+	 * Note: do not strchr(..., '\\0') — that always matches the string terminator.
+	 */
+        if (strchr(p, '\\') || strchr(p, '%')) {
                 return 1;
         }
 
@@ -84,10 +90,12 @@ int invalid_host(char *h) {
         size_t len = strlen(h);
         if (len == 0 || len > 255) return 1;
 
-        /* Reject obvious traversal, path separators, encoding tricks, controls */
+        /* Reject obvious traversal, path separators, encoding tricks, controls.
+	 * Note: do not strchr(..., '\\0') — that always matches the string terminator.
+	 */
         if (strstr(h, "..") ||
             strchr(h, '/') || strchr(h, '\\') ||
-            strchr(h, '%') || strchr(h, '\0')) {
+            strchr(h, '%')) {
                 return 1;
         }
 
@@ -436,7 +444,6 @@ int base64_decode(char *src, char *dest, size_t dest_size) {
 
 int pw_check(struct passwd *pw, char *pass) {
         char *cryptpass, *p;
-        struct spwd *spw;
 
         p = pw->pw_passwd;
         if (p[0] == '!' || p[0] == '*') {
@@ -449,8 +456,9 @@ int pw_check(struct passwd *pw, char *pass) {
                 return 0;
         }
 
+#if defined(__linux__)
         if (pw->pw_passwd[0] == 'x' && pw->pw_passwd[1] == '\0') {
-                spw = getspnam(pw->pw_name);
+                struct spwd *spw = getspnam(pw->pw_name);
                 if (!spw) {
                         return errno;
                 }
@@ -459,6 +467,7 @@ int pw_check(struct passwd *pw, char *pass) {
                         return errno;
                 }
         }
+#endif
 
         cryptpass = crypt(pass, p);
         if (!cryptpass) {

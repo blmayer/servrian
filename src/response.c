@@ -1,16 +1,19 @@
 #include "response.h"
 #include "aux.h"
 #include "defs.h"
+#include "tls_conn.h"
 #include <grp.h>
 #include <pwd.h>
-#include <shadow.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/sendfile.h>
+#endif
 
 extern char root[MAX_PATH_SIZE];
 extern char debug;
@@ -75,29 +78,48 @@ int get_header(int conn, char buffer[], size_t max_size) {
                 return -1;
         }
 
-        int pos = 4;
-        if (recv(conn, buffer, 4, 0) != 4) {
-                return -1;
-        }
-
+        int pos = 0;
         while (pos < (int)max_size - 1) {
-                if (strncmp(&buffer[pos - 4], "\r\n\r\n", 4) == 0) {
+                int r = conn_read(conn, buffer + pos, 1);
+                if (r < 1) {
+                        return pos > 0 ? -1 : -1;
+                }
+                pos += r;
+                if (pos >= 4 &&
+                    strncmp(&buffer[pos - 4], "\r\n\r\n", 4) == 0) {
                         break;
                 }
-                if (recv(conn, buffer + pos, 1, 0) < 1) {
-                        return -1;
-                }
-                pos++;
         }
 
         /* Check if we ran out of space without finding the terminator */
         if (pos >= (int)max_size - 1 &&
-            strncmp(&buffer[pos - 4], "\r\n\r\n", 4) != 0) {
+            (pos < 4 || strncmp(&buffer[pos - 4], "\r\n\r\n", 4) != 0)) {
                 return -2;  /* Header too large */
         }
 
         buffer[pos] = '\0';
         return pos;
+}
+
+/* Send a file body. Prefer Linux sendfile on plain TCP; otherwise buffer. */
+static int conn_send_file(int conn, int fd, int clen) {
+#if defined(__linux__)
+        if (!g_is_tls) {
+                return (int)sendfile(conn, fd, &(off_t){0}, clen);
+        }
+#endif
+        char buf[8192];
+        int left = clen;
+        while (left > 0) {
+                int chunk = left > (int)sizeof(buf) ? (int)sizeof(buf) : left;
+                int n = (int)read(fd, buf, chunk);
+                if (n <= 0)
+                        return -1;
+                if (conn_write(conn, buf, n) < 0)
+                        return -1;
+                left -= n;
+        }
+        return clen;
 }
 
 int handle_request(int cli_conn) {
@@ -117,6 +139,11 @@ int handle_request(int cli_conn) {
                 setsockopt(cli_conn, SOL_SOCKET, SO_SNDTIMEO, &tout, sizeof(tout));
         }
 
+        /* Optional TLS 1.3 (ClientHello) before HTTP */
+        if (try_tls_handshake(cli_conn) < 0) {
+                return 0;
+        }
+
         /* ---- Read the request and respond ------------------------------ */
 
 receive:
@@ -124,15 +151,15 @@ receive:
         bzero(&req, sizeof(struct request));
         bzero(header, MAX_HEADER_SIZE);
 
-        /* read request */
+        /* read request (plain or decrypted TLS application data) */
         int header_len = get_header(cli_conn, header, MAX_HEADER_SIZE);
         if (header_len < 0) {
                 if (header_len == -2) {
                         /* Header too large - send 400 if possible */
-                        dprintf(cli_conn,
-                                "HTTP/1.1 400 Bad Request\r\n"
-                                "Connection: Close\r\n"
-                                "Content-Length: 0\r\n\r\n");
+                        conn_printf(cli_conn,
+                                    "HTTP/1.1 400 Bad Request\r\n"
+                                    "Connection: Close\r\n"
+                                    "Content-Length: 0\r\n\r\n");
                 }
                 return 0;
         }
@@ -295,31 +322,31 @@ int serve(int conn, struct request r) {
                 rewind(page_file);             /* Go back to the start */
         }
 
-        dprintf(conn,
-                "HTTP/%.1f %d %s\r\n"
-                "Server: " SERVER_NAME "\r\n"
-                "Date: %s\r\n"
-                "Content-Length: %d\r\n",
-                r.version, status, status_text(status), date_line(), clen);
+        conn_printf(conn,
+                    "HTTP/%.1f %d %s\r\n"
+                    "Server: " SERVER_NAME "\r\n"
+                    "Date: %s\r\n"
+                    "Content-Length: %d\r\n",
+                    r.version, status, status_text(status), date_line(), clen);
 
         switch (compression[0]) {
         case 'g':
                 /* remove .gz from path so the mimetype is correct */
                 path[strlen(path) - 3] = 0;
-                dprintf(conn, "Content-Encoding: gzip\r\n");
+                conn_printf(conn, "Content-Encoding: gzip\r\n");
                 break;
         case 'b':
                 /* remove .br from path so the mimetype is correct */
                 path[strlen(path) - 3] = 0;
-                dprintf(conn, "Content-Encoding: br\r\n");
+                conn_printf(conn, "Content-Encoding: br\r\n");
         }
         if (closeconn) {
-                dprintf(conn, "Connection: Close\r\n");
+                conn_printf(conn, "Connection: Close\r\n");
         }
-        dprintf(conn, "Content-Type: %s\r\n\r\n", mime_type(path));
+        conn_printf(conn, "Content-Type: %s\r\n\r\n", mime_type(path));
 
         if (clen && strcmp(r.method, "HEAD")) {
-                sendfile(conn, fileno(page_file), &(off_t){0}, clen);
+                conn_send_file(conn, fileno(page_file), clen);
         }
         fclose(page_file);
 
@@ -330,15 +357,15 @@ int serve(int conn, struct request r) {
 }
 
 int serve_status(int conn, struct request req, int status, char *extra) {
-        return dprintf(conn,
-                       "HTTP/%.1f %d %s\r\n"
-                       "Server: " SERVER_NAME "\r\n"
-                       "Date: %s\r\n"
-                       "%s"
-                       "Connection: Close\r\n"
-                       "Content-Length: 0\r\n\r\n",
-                       req.version, status, status_text(status), date_line(),
-                       extra);
+        return conn_printf(conn,
+                           "HTTP/%.1f %d %s\r\n"
+                           "Server: " SERVER_NAME "\r\n"
+                           "Date: %s\r\n"
+                           "%s"
+                           "Connection: Close\r\n"
+                           "Content-Length: 0\r\n\r\n",
+                           req.version, status, status_text(status), date_line(),
+                           extra);
 }
 
 /*
@@ -454,9 +481,15 @@ int ppp(int conn, struct request r) {
 
         r.body = malloc(r.clen + 1);
         if (r.body) {
-                read(conn, r.body, r.clen);
-                r.body[r.clen] = 0;
-                write(outpipefd[1], r.body, r.clen);
+                int got = 0;
+                while (got < r.clen) {
+                        int n = conn_read(conn, r.body + got, r.clen - got);
+                        if (n <= 0)
+                                break;
+                        got += n;
+                }
+                r.body[got] = 0;
+                write(outpipefd[1], r.body, got);
         }
         close(outpipefd[1]);
         free(r.body);
@@ -464,7 +497,7 @@ int ppp(int conn, struct request r) {
         char body[MAX_HEADER_SIZE];
         ssize_t n;
         while ((n = read(inpipefd[0], body, sizeof(body))) > 0) {
-                write(conn, body, n);
+                conn_write(conn, body, (int)n);
         }
         close(inpipefd[0]);
 

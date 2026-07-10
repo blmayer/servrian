@@ -1,9 +1,11 @@
 #!/bin/sh
 
 # Set default values for variables
-CFLAGS="-g -O0 -Wall -Wextra -fsanitize=address -fsanitize=bounds"
+CFLAGS="-g -O0 -Wall -Wextra -I src -I src/tls"
+# Address sanitizer optional; TLS RSA is slow under ASAN — keep for debug only
 BIN_DIR="bin"
 SRC_DIR="src"
+TLS_DIR="src/tls"
 TEST_DIR="src/test"
 
 # Create the bin directory if it doesn't exist
@@ -16,8 +18,14 @@ build_objects() {
 	for src_file in "$SRC_DIR"/*.c
 	do
 		obj_file=$(basename "$src_file" .c).o
-		echo "cc $CFLAGS -c "$src_file" -o "$obj_file""
-		cc $CFLAGS -c "$src_file" -o "$obj_file"
+		echo "cc $CFLAGS -c $src_file -o $obj_file"
+		cc $CFLAGS -c "$src_file" -o "$obj_file" || exit 1
+	done
+	for src_file in "$TLS_DIR"/*.c
+	do
+		obj_file=$(basename "$src_file" .c).o
+		echo "cc $CFLAGS -c $src_file -o $obj_file"
+		cc $CFLAGS -c "$src_file" -o "$obj_file" || exit 1
 	done
 }
 
@@ -25,30 +33,35 @@ build_objects() {
 build_servrian() {
 	create_bin_dir
 	build_objects
-	echo "cc $CFLAGS -o "$BIN_DIR/servrian" ./*.o -lcrypt"
-	cc $CFLAGS -o "$BIN_DIR/servrian" ./*.o -lcrypt
+	# -lcrypt on Linux; macOS has crypt in libc
+	LIBS=""
+	if [ "$(uname -s)" = "Linux" ]; then
+		LIBS="-lcrypt"
+	fi
+	echo "cc $CFLAGS -o $BIN_DIR/servrian ./*.o $LIBS"
+	cc $CFLAGS -o "$BIN_DIR/servrian" ./*.o $LIBS || exit 1
 }
 
-# Build the test_hash executable
+# Build the test executables
 build_tests() {
 	create_bin_dir
 	for src_file in "$TEST_DIR"/*.c
 	do
 		bin_file=$(basename "$src_file" .c)
-		echo "cc $CFLAGS "$src_file" "$SRC_DIR/aux.c" -o "$BIN_DIR/$bin_file" -lcrypt"
-		cc $CFLAGS "$src_file" "$SRC_DIR/aux.c" -o "$BIN_DIR/$bin_file" -lcrypt
+		echo "cc $CFLAGS $src_file $SRC_DIR/aux.c -o $BIN_DIR/$bin_file -lcrypt"
+		cc $CFLAGS "$src_file" "$SRC_DIR/aux.c" -o "$BIN_DIR/$bin_file" -lcrypt || exit 1
 	done
 }
 
 # Clean build artifacts
 clean() {
 	rm -f ./*.o
-	rm -rf "$BIN_DIR/*"
+	rm -rf "$BIN_DIR"/*
 }
 
 # Debug build
 debug() {
-	export CFLAGS="$CFLAGS -fsanitize=address"
+	export CFLAGS="$CFLAGS -fsanitize=address -fsanitize=bounds"
 	build_servrian
 	"$BIN_DIR/servrian"
 }
@@ -56,35 +69,31 @@ debug() {
 # Compile the project based on the target
 main() {
 	case $1 in
-		servrian)
-			build_servrian
-			;;
-		release)
-			export CFLAGS="-Ofast"
-			main servrian
-			;;
-		clean)
-			clean
-			;;
-		test)
-			build_tests
-			for test in bin/test_*
-			do
-				"$test"
-			done
-			;;
-		test_hash)
-			build_test_hash
-			;;
-		debug)
-			debug
-			;;
-		"" | *)
-			echo "No target specified. Defaulting to 'release'."
-			main release
-			;;
+	servrian)
+		build_servrian
+		;;
+	release)
+		export CFLAGS="-Ofast -I src -I src/tls"
+		main servrian
+		;;
+	clean)
+		clean
+		;;
+	test)
+		build_tests
+		for test in bin/test_*
+		do
+			"$test"
+		done
+		;;
+	debug)
+		debug
+		;;
+	"" | *)
+		echo "No target specified. Defaulting to 'release'."
+		main release
+		;;
 	esac
 }
 
 main "$@"
-

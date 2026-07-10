@@ -31,6 +31,24 @@ Simply run:
 To install `./build install` will copy the executable to `.local/bin/`.
 
 
+## TLS 1.3 (experimental)
+
+Didactic TLS 1.3 is built in (`src/tls/`). Same connection can serve plain
+HTTP or TLS: if the first record is a ClientHello, a handshake is performed.
+
+```sh
+# generate a demo cert (Ed25519 or RSA)
+openssl req -x509 -newkey ed25519 -keyout server.key -out server.crt \
+  -days 365 -nodes -subj '/CN=localhost'
+
+./build servrian
+./bin/servrian -r web/ -c server.crt -k server.key
+# or: CERT=server.crt KEY=server.key PORT=8443 ./bin/servrian -r web/
+```
+
+Key exchange is X25519; CertificateVerify supports Ed25519 and
+`rsa_pss_rsae_sha256`. Not a production TLS stack.
+
 ## Running
 
 There must be a folder named `web` in the same directory as servrian,
