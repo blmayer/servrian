@@ -11,6 +11,11 @@ struct rsa_key {
 	int e_len;
 	unsigned char d[RSA_MAX_BYTES]; /* private exponent (sign only) */
 	int d_len;
+	/* CRT parts of the private key (p_len 0 when absent) */
+	unsigned char p[RSA_MAX_BYTES / 2], q[RSA_MAX_BYTES / 2];
+	unsigned char dp[RSA_MAX_BYTES / 2], dq[RSA_MAX_BYTES / 2];
+	unsigned char qinv[RSA_MAX_BYTES / 2];
+	int p_len, q_len, dp_len, dq_len, qinv_len;
 };
 
 /* RSA-PSS with SHA-256, salt length = 32 (TLS 1.3 rsa_pss_rsae_sha256).

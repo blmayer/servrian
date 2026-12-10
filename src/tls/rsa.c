@@ -4,6 +4,10 @@
  *
  * Big integers are little-endian arrays of 32-bit limbs.
  * On the wire / in DER, RSA numbers are big-endian bytes.
+ *
+ * Signing uses Montgomery multiplication with a 4-bit window, and the
+ * Chinese Remainder Theorem when the key file has p and q: two
+ * half-size exponentiations instead of one full one.
  */
 
 #include "rsa.h"
@@ -26,15 +30,6 @@ static void bn_zero(bn *a)
 {
 	memset(a->v, 0, sizeof(a->v));
 	a->n = 0;
-}
-
-static void bn_set_u32(bn *a, unsigned int x)
-{
-	bn_zero(a);
-	if (x) {
-		a->v[0] = x;
-		a->n = 1;
-	}
 }
 
 static void bn_norm(bn *a)
@@ -193,6 +188,8 @@ static void bn_shl(bn *d, const bn *a, int bits)
 /*
  * Modular reduction: r = x mod m.
  * Binary long division: subtract m shifted to align MSBs (learning-friendly).
+ * Slow (one bit per round), so it only runs a few times per signature;
+ * the exponentiation itself uses mont_mul below.
  */
 static void bn_mod(bn *r, const bn *x, const bn *m)
 {
@@ -222,31 +219,193 @@ static void bn_modmul(bn *r, const bn *a, const bn *b, const bn *m)
 	bn_mod(r, &t, m);
 }
 
-/* r = base^exp mod m  (exp is big-endian bytes) */
-static void bn_modexp(bn *r, const bn *base, const unsigned char *exp,
-		      int exp_len, const bn *m)
+/* d = a + b */
+static void bn_add(bn *d, const bn *a, const bn *b)
 {
-	bn res, b, t;
-	int i, j;
+	unsigned long long c = 0;
+	int i, n = a->n > b->n ? a->n : b->n;
+	for (i = 0; i < n; i++) {
+		c += (unsigned long long)(i < a->n ? a->v[i] : 0) +
+		     (i < b->n ? b->v[i] : 0);
+		d->v[i] = (unsigned int)c;
+		c >>= 32;
+	}
+	if (c && n < BN_LIMBS)
+		d->v[n++] = (unsigned int)c;
+	d->n = n;
+	for (i = n; i < BN_LIMBS; i++)
+		d->v[i] = 0;
+	bn_norm(d);
+}
 
-	bn_set_u32(&res, 1);
-	bn_copy(&b, base);
-	/* skip leading zero bytes of exp */
+/* ---- Montgomery multiplication -------------------------------------- */
+
+/*
+ * For an odd n-limb modulus m let R = 2^(32n). mont_mul(a, b) returns
+ * a*b/R mod m. A number x is kept as x*R mod m ("Montgomery form");
+ * the product of two such numbers comes out in the same form. Instead
+ * of dividing by m, each round adds the multiple of m that zeroes the
+ * lowest limb and then drops that limb: n rounds divide by R exactly.
+ * This replaces the bit-at-a-time bn_mod above in every step of the
+ * exponentiation (about 100x less work).
+ */
+typedef struct {
+	unsigned int m[BN_LIMBS];
+	unsigned int rr[BN_LIMBS]; /* R^2 mod m, converts into the form */
+	unsigned int minv;	   /* -1/m mod 2^32 */
+	int n;
+} mont;
+
+/* r = a*b/R mod m. a < R, b < m; r may alias a or b. */
+static void mont_mul(unsigned int *r, const unsigned int *a,
+		     const unsigned int *b, const mont *M)
+{
+	unsigned int t[BN_LIMBS + 2], u[BN_LIMBS], q, keep;
+	unsigned long long c;
+	long long br;
+	int i, j, n = M->n;
+
+	memset(t, 0, sizeof(t[0]) * (n + 2));
+	for (i = 0; i < n; i++) {
+		/* t += a * b[i] */
+		c = 0;
+		for (j = 0; j < n; j++) {
+			c += (unsigned long long)a[j] * b[i] + t[j];
+			t[j] = (unsigned int)c;
+			c >>= 32;
+		}
+		c += t[n];
+		t[n] = (unsigned int)c;
+		t[n + 1] = (unsigned int)(c >> 32);
+
+		/* t = (t + q*m) / 2^32, q chosen so the low limb is 0 */
+		q = t[0] * M->minv;
+		c = ((unsigned long long)q * M->m[0] + t[0]) >> 32;
+		for (j = 1; j < n; j++) {
+			c += (unsigned long long)q * M->m[j] + t[j];
+			t[j - 1] = (unsigned int)c;
+			c >>= 32;
+		}
+		c += t[n];
+		t[n - 1] = (unsigned int)c;
+		t[n] = t[n + 1] + (unsigned int)(c >> 32);
+	}
+
+	/* t < 2m. u = t - m; keep t if that borrowed. Both are computed
+	 * every time, so the timing does not show which one was kept. */
+	br = 0;
+	for (j = 0; j < n; j++) {
+		br += (long long)t[j] - M->m[j];
+		u[j] = (unsigned int)br;
+		br >>= 32;
+	}
+	br += t[n];
+	keep = (unsigned int)br; /* all ones when t < m, else 0 */
+	for (j = 0; j < n; j++)
+		r[j] = (t[j] & keep) | (u[j] & ~keep);
+}
+
+/* Fill M for an odd modulus m. Returns -1 if m is even or zero. */
+static int mont_setup(mont *M, const bn *m)
+{
+	unsigned int x, top, nt;
+	int i, j, n = m->n;
+
+	if (n == 0 || !(m->v[0] & 1))
+		return -1;
+	memset(M, 0, sizeof(*M));
+	M->n = n;
+	memcpy(M->m, m->v, sizeof(m->v[0]) * n);
+
+	/* Newton's iteration doubles the correct low bits each time:
+	 * 3 -> 6 -> 12 -> 24 -> 48. */
+	x = m->v[0];
+	for (i = 0; i < 4; i++)
+		x *= 2 - m->v[0] * x;
+	M->minv = 0u - x;
+
+	/* R^2 mod m: start at 1, double 2*32n times, subtracting m
+	 * whenever the value reaches it. */
+	M->rr[0] = 1;
+	for (i = 0; i < 64 * n; i++) {
+		top = 0;
+		for (j = 0; j < n; j++) {
+			nt = M->rr[j] >> 31;
+			M->rr[j] = M->rr[j] << 1 | top;
+			top = nt;
+		}
+		if (!top) {
+			for (j = n - 1; j >= 0; j--)
+				if (M->rr[j] != M->m[j])
+					break;
+			if (j >= 0 && M->rr[j] < M->m[j])
+				continue;
+		}
+		{
+			long long b = 0;
+			for (j = 0; j < n; j++) {
+				b += (long long)M->rr[j] - M->m[j];
+				M->rr[j] = (unsigned int)b;
+				b >>= 32;
+			}
+		}
+	}
+	return 0;
+}
+
+/*
+ * r = base^exp mod m (exp is big-endian bytes), m odd.
+ * Fixed 4-bit window: per exponent nibble, 4 squarings and one
+ * multiply by a precomputed base^0..base^15. The table entry is picked
+ * by reading all 16 with a mask, so memory access does not depend on
+ * the key bits either.
+ */
+static int bn_modexp(bn *r, const bn *base, const unsigned char *exp,
+		     int exp_len, const bn *m)
+{
+	static const unsigned int one_v[BN_LIMBS] = { 1 };
+	unsigned int tab[16][BN_LIMBS], acc[BN_LIMBS], w[BN_LIMBS];
+	mont M;
+	bn b;
+	int i, j, k, n;
+
+	if (mont_setup(&M, m) < 0)
+		return -1;
+	n = M.n;
+	bn_mod(&b, base, m);
+
+	mont_mul(tab[0], one_v, M.rr, &M); /* 1 in Montgomery form */
+	mont_mul(tab[1], b.v, M.rr, &M);   /* base */
+	for (k = 2; k < 16; k++)
+		mont_mul(tab[k], tab[k - 1], tab[1], &M);
+
+	memcpy(acc, tab[0], sizeof(acc[0]) * n);
 	while (exp_len > 0 && *exp == 0) {
 		exp++;
 		exp_len--;
 	}
-	for (i = 0; i < exp_len; i++) {
-		for (j = 7; j >= 0; j--) {
-			bn_modmul(&t, &res, &res, m); /* square */
-			bn_copy(&res, &t);
-			if ((exp[i] >> j) & 1) {
-				bn_modmul(&t, &res, &b, m);
-				bn_copy(&res, &t);
-			}
+	for (i = 0; i < 2 * exp_len; i++) {
+		unsigned int nib = (exp[i / 2] >> (i & 1 ? 0 : 4)) & 15;
+
+		for (k = 0; k < 4; k++)
+			mont_mul(acc, acc, acc, &M);
+		memset(w, 0, sizeof(w[0]) * n);
+		for (k = 0; k < 16; k++) {
+			/* mask is all ones only when k == nib */
+			unsigned int mask = ((k ^ nib) - 1u) >> 8;
+			mask = 0u - (mask & 1);
+			for (j = 0; j < n; j++)
+				w[j] |= tab[k][j] & mask;
 		}
+		mont_mul(acc, acc, w, &M);
 	}
-	bn_copy(r, &res);
+	mont_mul(acc, acc, one_v, &M); /* leave Montgomery form */
+
+	bn_zero(r);
+	memcpy(r->v, acc, sizeof(acc[0]) * n);
+	r->n = n;
+	bn_norm(r);
+	return 0;
 }
 
 /* ---- MGF1-SHA256 (RFC 8017 B.2.1) ------------------------------------ */
@@ -420,7 +579,7 @@ int rsa_pss_sha256_sign(const struct rsa_key *key,
 			unsigned char *sig, int *sig_len)
 {
 	unsigned char mhash[32], em[RSA_MAX_BYTES];
-	bn n, d, m, s;
+	bn n, m, s;
 	int mod_bits, em_len;
 
 	if (key->n_len <= 0 || key->d_len <= 0 || key->n_len > RSA_MAX_BYTES)
@@ -445,8 +604,38 @@ int rsa_pss_sha256_sign(const struct rsa_key *key,
 		return -1;
 	}
 
-	bn_from_be(&d, key->d, key->d_len);
-	bn_modexp(&s, &m, key->d, key->d_len, &n);
+	if (key->p_len > 0) {
+		/*
+		 * CRT (RFC 8017 5.1.2): s1 = m^dP mod p, s2 = m^dQ mod q,
+		 * h = qInv (s1 - s2) mod p, s = s2 + q h.
+		 */
+		bn p, q, qinv, s1, s2, h, t;
+
+		bn_from_be(&p, key->p, key->p_len);
+		bn_from_be(&q, key->q, key->q_len);
+		bn_from_be(&qinv, key->qinv, key->qinv_len);
+		if (bn_modexp(&s1, &m, key->dp, key->dp_len, &p) < 0 ||
+		    bn_modexp(&s2, &m, key->dq, key->dq_len, &q) < 0)
+			return -1;
+		bn_mod(&t, &s2, &p);
+		if (bn_cmp(&s1, &t) < 0)
+			bn_add(&s1, &s1, &p);
+		bn_sub(&h, &s1, &t);
+		bn_modmul(&h, &h, &qinv, &p);
+		bn_mul(&t, &h, &q);
+		bn_add(&s, &t, &s2);
+
+		/* A wrong CRT result (bad key file, a glitch) would give
+		 * away p to whoever gets the signature; check it with the
+		 * public exponent before sending. */
+		if (bn_modexp(&t, &s, key->e, key->e_len, &n) < 0 ||
+		    bn_cmp(&t, &m) != 0) {
+			puts("RSA: CRT signature failed its check");
+			return -1;
+		}
+	} else if (bn_modexp(&s, &m, key->d, key->d_len, &n) < 0) {
+		return -1;
+	}
 	bn_to_be(&s, sig, key->n_len);
 	*sig_len = key->n_len;
 	return 0;
@@ -472,7 +661,8 @@ int rsa_pss_sha256_verify(const struct rsa_key *key,
 	}
 
 	/* m = s^e mod n */
-	bn_modexp(&m, &s, key->e, key->e_len, &n);
+	if (bn_modexp(&m, &s, key->e, key->e_len, &n) < 0)
+		return -1;
 	em_len = key->n_len;
 	bn_to_be(&m, em, em_len);
 	mod_bits = bn_bitlen(&n);
@@ -687,8 +877,29 @@ int rsa_priv_from_der(const unsigned char *der, int der_len,
 	if (der_integer(seq, seq_len, key->d, RSA_MAX_BYTES, &key->d_len,
 			&c) < 0)
 		return -1;
+	seq += c;
+	seq_len -= c;
 
-	printf("Loaded RSA private key: n=%d bytes d=%d bytes\n",
-	       key->n_len, key->d_len);
+	/* p, q, dP, dQ, qInv for CRT signing. Without them, sign with d. */
+	{
+		unsigned char *f[5] = { key->p, key->q, key->dp, key->dq,
+					key->qinv };
+		int *fl[5] = { &key->p_len, &key->q_len, &key->dp_len,
+			       &key->dq_len, &key->qinv_len };
+		int k;
+
+		for (k = 0; k < 5; k++) {
+			if (der_integer(seq, seq_len, f[k], RSA_MAX_BYTES / 2,
+					fl[k], &c) < 0)
+				break;
+			seq += c;
+			seq_len -= c;
+		}
+		if (k < 5)
+			key->p_len = 0;
+	}
+
+	printf("Loaded RSA private key: n=%d bytes d=%d bytes%s\n",
+	       key->n_len, key->d_len, key->p_len ? " (CRT)" : "");
 	return 0;
 }
