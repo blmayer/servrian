@@ -6,8 +6,10 @@
 /* Per-process connection state (child handles one client after fork). */
 extern int g_is_tls;
 extern struct tlsSession g_tls;
-extern char *g_cert_path;
-extern char *g_key_path;
+extern char *g_cert_dir;
+
+/* Load DIR/<domain>/{fullchain,privkey}.pem for every domain. 0 if any. */
+int load_certs(const char *dir);
 
 /* Optional TLS upgrade after accept. Returns 0 ok, -1 fatal error.
  * is_tls is set if a TLS handshake completed.

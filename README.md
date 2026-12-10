@@ -41,10 +41,21 @@ HTTP or TLS: if the first record is a ClientHello, a handshake is performed.
 openssl req -x509 -newkey ed25519 -keyout server.key -out server.crt \
   -days 365 -nodes -subj '/CN=localhost'
 
+mkdir -p certs/localhost
+mv server.crt certs/localhost/fullchain.pem
+mv server.key certs/localhost/privkey.pem
+
 ./build servrian
-./bin/servrian -r web/ -c server.crt -k server.key
-# or: CERT=server.crt KEY=server.key PORT=8443 ./bin/servrian -r web/
+./bin/servrian -r web/ -c certs/
 ```
+
+Certificates are laid out like the sites: `certs/<domain>/fullchain.pem`
+and `certs/<domain>/privkey.pem`, the layout of certbot's
+`/etc/letsencrypt/live`, so `-c /etc/letsencrypt/live` works as is. All
+of them are loaded at startup, and each connection gets the one named by
+the client's SNI. A name with no directory gets no TLS (the connection is
+closed), as a Host with no site directory gets no site. Restart after
+renewing a certificate.
 
 Key exchange is X25519; CertificateVerify supports Ed25519 and
 `rsa_pss_rsae_sha256`. Not a production TLS stack.

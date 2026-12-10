@@ -53,10 +53,6 @@ int main(int argc, char *argv[]) {
                 }
         }
 
-        /* Optional TLS cert/key from environment */
-        g_cert_path = getenv("CERT");
-        g_key_path = getenv("KEY");
-
         for (int i = 1; i < argc; i++) {
                 if (argv[i][0] != '-')
                         continue;
@@ -65,26 +61,19 @@ int main(int argc, char *argv[]) {
                         printf("set root dir to %s\n", root);
                         i++;
                 } else if ((strcmp(argv[i], "-c") == 0 ||
-                            strcmp(argv[i], "--cert") == 0) &&
+                            strcmp(argv[i], "--certs") == 0) &&
                            argv[i + 1]) {
-                        g_cert_path = argv[++i];
-                        printf("TLS cert: %s\n", g_cert_path);
-                } else if ((strcmp(argv[i], "-k") == 0 ||
-                            strcmp(argv[i], "--key") == 0) &&
-                           argv[i + 1]) {
-                        g_key_path = argv[++i];
-                        printf("TLS key: %s\n", g_key_path);
+                        g_cert_dir = argv[++i];
                 }
         }
 
-        if ((g_cert_path && !g_key_path) || (!g_cert_path && g_key_path)) {
-                fprintf(stderr, "Both cert and key required for TLS "
-                                "(-c/-k or CERT/KEY env)\n");
-                return 1;
-        }
-        if (g_cert_path && g_key_path) {
-                printf("TLS enabled (CERT=%s KEY=%s)\n", g_cert_path,
-                       g_key_path);
+        if (g_cert_dir) {
+                if (load_certs(g_cert_dir) < 0) {
+                        fprintf(stderr, "no certificates in %s\n",
+                                g_cert_dir);
+                        return 1;
+                }
+                printf("TLS enabled (certs from %s)\n", g_cert_dir);
         }
 
         signal(SIGINT, sig_handler);

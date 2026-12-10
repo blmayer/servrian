@@ -13,6 +13,22 @@
 #define SIGN_ALG_ED25519        1
 #define SIGN_ALG_RSA_PSS_SHA256 2 /* SignatureScheme 0x0804 */
 
+/*
+ * A certificate and its key. extra_certs holds the rest of a fullchain
+ * file, already framed as TLS 1.3 CertificateEntry (3-byte len, DER, 2
+ * zero extension bytes), sent after the leaf.
+ */
+struct tls_cert {
+	unsigned char cert_data[4096];
+	int cert_len;
+	unsigned char extra_certs[4096];
+	int extra_len;
+	int sign_alg;               /* SIGN_ALG_* */
+	unsigned char sign_key[32]; /* Ed25519 seed (private) */
+	unsigned char sign_pub[32]; /* Ed25519 public key */
+	struct rsa_key rsa;         /* RSA public key, private too once loaded */
+};
+
 /* A structure to hold TLS session state */
 struct tlsSession {
 	char ver[2];
@@ -47,30 +63,16 @@ struct tlsSession {
 	/* Transcript hash (running SHA-256 of handshake messages) */
 	unsigned char transcript[32];
 
-	/* Certificate data. extra_certs holds later chain certs already
-	 * framed as TLS 1.3 CertificateEntry (3-byte len, DER, 2 zero
-	 * extension bytes).
-	 */
-	unsigned char cert_data[4096];
-	int cert_len;
-	unsigned char extra_certs[4096];
-	int extra_len;
+	/* Host name the client asked for (SNI), lowercased */
+	char sni[256];
 
-	/* Signing algorithm in use for this session */
-	int sign_alg; /* SIGN_ALG_* */
+	/* Server: our certificate and key. Client: optional pin, the
+	 * server's key must match this certificate's. Not owned by the
+	 * session (loaded once, shared by every connection). */
+	const struct tls_cert *cert;
 
-	/* Ed25519 material */
-	unsigned char sign_key[32];  /* Ed25519 seed */
-	unsigned char sign_pub[32];  /* Ed25519 public key (ours or peer) */
-
-	/* RSA material (rsa_pss_rsae_sha256) */
-	struct rsa_key rsa;
-
-	/* Optional pin: peer cert key must match what we loaded */
-	int expect_pub_set;
-	int expect_alg;
-	unsigned char expect_pub[32];       /* Ed25519 pin */
-	struct rsa_key expect_rsa;          /* RSA pin (n, e) */
+	/* Client: the certificate the server sent */
+	struct tls_cert peer;
 
 	/* Handshake message buffer for transcript */
 	unsigned char hs_buf[16384];
@@ -103,7 +105,7 @@ int send_server_cert(int conn, struct tlsSession *session);
 /* ---- Extension parsing ---------------------------------------------- */
 
 int parse_extensions(unsigned char *msg, struct tlsSession *session);
-short parse_server_name_ext(unsigned char **msg);
+short parse_server_name_ext(unsigned char **msg, struct tlsSession *session);
 short parse_supported_groups_ext(unsigned char **msg);
 short parse_ec_point_formats_ext(unsigned char **msg);
 short parse_signature_algorithms_ext(unsigned char **msg);
@@ -174,12 +176,12 @@ int tls_read(int conn, struct tlsSession *s,
 
 /* ---- Certificate loading -------------------------------------------- */
 
-int load_certificate(const char *cert_path, struct tlsSession *s);
-int load_private_key(const char *key_path, struct tlsSession *s);
+int load_certificate(const char *cert_path, struct tls_cert *c);
+int load_private_key(const char *key_path, struct tls_cert *c);
 int extract_ed25519_pub_from_cert(const unsigned char *der, int der_len,
 				  unsigned char pub[32]);
 int extract_public_from_cert(const unsigned char *der, int der_len,
-			     struct tlsSession *s);
+			     struct tls_cert *c);
 
 /* ---- X25519 / Ed25519 ----------------------------------------------- */
 

@@ -809,17 +809,17 @@ int extract_ed25519_pub_from_cert(const unsigned char *der, int der_len,
 	return -1;
 }
 
-/* Prefer Ed25519; fall back to RSA. Fills s->sign_alg and key material. */
+/* Prefer Ed25519; fall back to RSA. Fills c->sign_alg and key material. */
 int extract_public_from_cert(const unsigned char *der, int der_len,
-			     struct tlsSession *s)
+			     struct tls_cert *c)
 {
-	if (extract_ed25519_pub_from_cert(der, der_len, s->sign_pub) == 0) {
-		s->sign_alg = SIGN_ALG_ED25519;
+	if (extract_ed25519_pub_from_cert(der, der_len, c->sign_pub) == 0) {
+		c->sign_alg = SIGN_ALG_ED25519;
 		puts("Certificate public key: Ed25519");
 		return 0;
 	}
-	if (rsa_pub_from_cert(der, der_len, &s->rsa) == 0) {
-		s->sign_alg = SIGN_ALG_RSA_PSS_SHA256;
+	if (rsa_pub_from_cert(der, der_len, &c->rsa) == 0) {
+		c->sign_alg = SIGN_ALG_RSA_PSS_SHA256;
 		puts("Certificate public key: RSA (will use PSS-SHA256)");
 		return 0;
 	}
@@ -847,7 +847,7 @@ static int build_cert_verify_content(struct tlsSession *s,
 	return pos;
 }
 
-int load_certificate(const char *cert_path, struct tlsSession *s)
+int load_certificate(const char *cert_path, struct tls_cert *c)
 {
 	FILE *f = fopen(cert_path, "r");
 	if (!f) { perror("open cert"); return -1; }
@@ -867,12 +867,12 @@ int load_certificate(const char *cert_path, struct tlsSession *s)
 	char *end = strstr(start, "-----END CERTIFICATE-----");
 	if (!end) return -1;
 
-	s->cert_len = b64_decode(start, end - start,
-				 s->cert_data, sizeof(s->cert_data));
-	printf("Loaded certificate: %d bytes DER\n", s->cert_len);
+	c->cert_len = b64_decode(start, end - start,
+				 c->cert_data, sizeof(c->cert_data));
+	printf("Loaded certificate: %d bytes DER\n", c->cert_len);
 
 	/* Rest of a fullchain file, sent after the leaf. */
-	s->extra_len = 0;
+	c->extra_len = 0;
 	{
 		char *scan = end;
 
@@ -889,14 +889,14 @@ int load_certificate(const char *cert_path, struct tlsSession *s)
 				break;
 			der_len = b64_decode(start, end - start, der, sizeof(der));
 			if (der_len > 0 &&
-			    s->extra_len + 5 + der_len <= (int)sizeof(s->extra_certs)) {
-				s->extra_certs[s->extra_len++] = (der_len >> 16) & 0xff;
-				s->extra_certs[s->extra_len++] = (der_len >> 8) & 0xff;
-				s->extra_certs[s->extra_len++] = der_len & 0xff;
-				memcpy(s->extra_certs + s->extra_len, der, der_len);
-				s->extra_len += der_len;
-				s->extra_certs[s->extra_len++] = 0;
-				s->extra_certs[s->extra_len++] = 0;
+			    c->extra_len + 5 + der_len <= (int)sizeof(c->extra_certs)) {
+				c->extra_certs[c->extra_len++] = (der_len >> 16) & 0xff;
+				c->extra_certs[c->extra_len++] = (der_len >> 8) & 0xff;
+				c->extra_certs[c->extra_len++] = der_len & 0xff;
+				memcpy(c->extra_certs + c->extra_len, der, der_len);
+				c->extra_len += der_len;
+				c->extra_certs[c->extra_len++] = 0;
+				c->extra_certs[c->extra_len++] = 0;
 				printf("Loaded chain certificate: %d bytes DER\n",
 				       der_len);
 			}
@@ -904,28 +904,14 @@ int load_certificate(const char *cert_path, struct tlsSession *s)
 		}
 	}
 
-	/*
-	 * On the client, loading a cert means "I trust this key" (a pin).
-	 * Store the expected public key separately so the on-wire cert
-	 * can be compared later. Server also calls this; load_private_key
-	 * then sets the private half.
-	 */
-	if (extract_public_from_cert(s->cert_data, s->cert_len, s) == 0) {
-		s->expect_pub_set = 1;
-		s->expect_alg = s->sign_alg;
-		if (s->sign_alg == SIGN_ALG_ED25519) {
-			memcpy(s->expect_pub, s->sign_pub, 32);
-			puts("Pinned Ed25519 public key from certificate");
-		} else if (s->sign_alg == SIGN_ALG_RSA_PSS_SHA256) {
-			s->expect_rsa = s->rsa;
-			puts("Pinned RSA public key from certificate");
-		}
-	}
+	/* The public key: a client pins it (session->cert), a server
+	 * then adds the private half with load_private_key. */
+	extract_public_from_cert(c->cert_data, c->cert_len, c);
 
 	return 0;
 }
 
-int load_private_key(const char *key_path, struct tlsSession *s)
+int load_private_key(const char *key_path, struct tls_cert *c)
 {
 	FILE *f = fopen(key_path, "r");
 	if (!f) { perror("open key"); return -1; }
@@ -966,10 +952,10 @@ int load_private_key(const char *key_path, struct tlsSession *s)
 			if (der[i] == 0x04 && der[i + 1] == 0x20) {
 				/* Heuristic: Ed25519 keys are short (~48 bytes) */
 				if (der_len < 96) {
-					memcpy(s->sign_key, &der[i + 2], 32);
-					ed25519_public_from_seed(s->sign_key,
-								 s->sign_pub);
-					s->sign_alg = SIGN_ALG_ED25519;
+					memcpy(c->sign_key, &der[i + 2], 32);
+					ed25519_public_from_seed(c->sign_key,
+								 c->sign_pub);
+					c->sign_alg = SIGN_ALG_ED25519;
 					printf("Loaded Ed25519 private key\n");
 					return 0;
 				}
@@ -978,8 +964,8 @@ int load_private_key(const char *key_path, struct tlsSession *s)
 	}
 
 	/* RSA private key (PKCS#8 or PKCS#1 DER) */
-	if (rsa_priv_from_der(der, der_len, &s->rsa) == 0) {
-		s->sign_alg = SIGN_ALG_RSA_PSS_SHA256;
+	if (rsa_priv_from_der(der, der_len, &c->rsa) == 0) {
+		c->sign_alg = SIGN_ALG_RSA_PSS_SHA256;
 		return 0;
 	}
 
@@ -992,6 +978,10 @@ int load_private_key(const char *key_path, struct tlsSession *s)
 int do_server_handshake(int conn, struct tlsSession *s)
 {
 	s->is_server = 1;
+	if (!s->cert) {
+		puts("No certificate for this session");
+		return -1;
+	}
 
 	/* Compute shared secret: X25519(server_private, client_public) */
 	unsigned char scalar[32];
@@ -1032,31 +1022,31 @@ int do_server_handshake(int conn, struct tlsSession *s)
 
 		cert_msg[pos++] = 0x0b; /* certificate */
 		/* Handshake length */
-		int hs_len = 1 + 3 + 3 + s->cert_len + 2 + s->extra_len;
+		int hs_len = 1 + 3 + 3 + s->cert->cert_len + 2 + s->cert->extra_len;
 		cert_msg[pos++] = (hs_len >> 16) & 0xff;
 		cert_msg[pos++] = (hs_len >> 8) & 0xff;
 		cert_msg[pos++] = hs_len & 0xff;
 		/* Request context (empty for server) */
 		cert_msg[pos++] = 0;
 		/* Certificate list length */
-		int list_len = 3 + s->cert_len + 2 + s->extra_len;
+		int list_len = 3 + s->cert->cert_len + 2 + s->cert->extra_len;
 		cert_msg[pos++] = (list_len >> 16) & 0xff;
 		cert_msg[pos++] = (list_len >> 8) & 0xff;
 		cert_msg[pos++] = list_len & 0xff;
 		/* Certificate entry: length */
-		cert_msg[pos++] = (s->cert_len >> 16) & 0xff;
-		cert_msg[pos++] = (s->cert_len >> 8) & 0xff;
-		cert_msg[pos++] = s->cert_len & 0xff;
+		cert_msg[pos++] = (s->cert->cert_len >> 16) & 0xff;
+		cert_msg[pos++] = (s->cert->cert_len >> 8) & 0xff;
+		cert_msg[pos++] = s->cert->cert_len & 0xff;
 		/* Certificate data */
-		memcpy(&cert_msg[pos], s->cert_data, s->cert_len);
-		pos += s->cert_len;
+		memcpy(&cert_msg[pos], s->cert->cert_data, s->cert->cert_len);
+		pos += s->cert->cert_len;
 		/* Extensions (empty) */
 		cert_msg[pos++] = 0;
 		cert_msg[pos++] = 0;
-		if (s->extra_len > 0 &&
-		    pos + s->extra_len <= (int)sizeof(cert_msg)) {
-			memcpy(cert_msg + pos, s->extra_certs, s->extra_len);
-			pos += s->extra_len;
+		if (s->cert->extra_len > 0 &&
+		    pos + s->cert->extra_len <= (int)sizeof(cert_msg)) {
+			memcpy(cert_msg + pos, s->cert->extra_certs, s->cert->extra_len);
+			pos += s->cert->extra_len;
 		}
 
 		transcript_append(s, cert_msg, pos);
@@ -1081,14 +1071,14 @@ int do_server_handshake(int conn, struct tlsSession *s)
 		int sig_len = 0;
 		unsigned char scheme[2];
 
-		if (s->sign_alg == SIGN_ALG_ED25519) {
-			ed25519_sign(sig_content, sig_pos, s->sign_key, sig);
+		if (s->cert->sign_alg == SIGN_ALG_ED25519) {
+			ed25519_sign(sig_content, sig_pos, s->cert->sign_key, sig);
 			sig_len = 64;
 			scheme[0] = 0x08;
 			scheme[1] = 0x07; /* ed25519 */
 			puts("CertificateVerify: Ed25519");
-		} else if (s->sign_alg == SIGN_ALG_RSA_PSS_SHA256) {
-			if (rsa_pss_sha256_sign(&s->rsa, sig_content, sig_pos,
+		} else if (s->cert->sign_alg == SIGN_ALG_RSA_PSS_SHA256) {
+			if (rsa_pss_sha256_sign(&s->cert->rsa, sig_content, sig_pos,
 						sig, &sig_len) < 0) {
 				puts("RSA-PSS sign failed");
 				return -1;
@@ -1366,56 +1356,56 @@ int do_client_handshake(int conn, struct tlsSession *s, const char *host)
 				int clen = (p[0] << 16) | (p[1] << 8) | p[2];
 				p += 3;
 
-				if (clen <= 0 || clen > (int)sizeof(s->cert_data)) {
+				if (clen <= 0 || clen > (int)sizeof(s->peer.cert_data)) {
 					puts("Certificate too large or empty");
 					return -1;
 				}
-				memcpy(s->cert_data, p, clen);
-				s->cert_len = clen;
+				memcpy(s->peer.cert_data, p, clen);
+				s->peer.cert_len = clen;
 				printf("Received Certificate (%d bytes DER)\n",
 				       clen);
 
 				/* Peer signing key lives in this cert */
-				if (extract_public_from_cert(s->cert_data,
-							     s->cert_len,
-							     s) < 0)
+				if (extract_public_from_cert(s->peer.cert_data,
+							     s->peer.cert_len,
+							     &s->peer) < 0)
 					return -1;
 
 				/*
-				 * If the user pinned a cert (load_certificate),
+				 * If the user pinned a cert (s->cert),
 				 * the on-wire key must match that pin.
 				 * Without a pin we still verify CertificateVerify
 				 * against this key — that binds the handshake to
 				 * the cert, but a full trust store is still needed
 				 * for real MITM resistance.
 				 */
-				if (s->expect_pub_set) {
-					if (s->expect_alg != s->sign_alg) {
+				if (s->cert) {
+					if (s->cert->sign_alg != s->peer.sign_alg) {
 						puts("Certificate key type "
 						     "does not match pin");
 						return -1;
 					}
-					if (s->sign_alg == SIGN_ALG_ED25519) {
+					if (s->peer.sign_alg == SIGN_ALG_ED25519) {
 						int i, diff = 0;
 						for (i = 0; i < 32; i++)
-							diff |= s->expect_pub[i] ^
-								s->sign_pub[i];
+							diff |= s->cert->sign_pub[i] ^
+								s->peer.sign_pub[i];
 						if (diff != 0) {
 							puts("Ed25519 pin mismatch");
 							return -1;
 						}
-					} else if (s->sign_alg ==
+					} else if (s->peer.sign_alg ==
 						   SIGN_ALG_RSA_PSS_SHA256) {
-						if (s->expect_rsa.n_len !=
-							    s->rsa.n_len ||
-						    memcmp(s->expect_rsa.n,
-							   s->rsa.n,
-							   s->rsa.n_len) != 0 ||
-						    s->expect_rsa.e_len !=
-							    s->rsa.e_len ||
-						    memcmp(s->expect_rsa.e,
-							   s->rsa.e,
-							   s->rsa.e_len) != 0) {
+						if (s->cert->rsa.n_len !=
+							    s->peer.rsa.n_len ||
+						    memcmp(s->cert->rsa.n,
+							   s->peer.rsa.n,
+							   s->peer.rsa.n_len) != 0 ||
+						    s->cert->rsa.e_len !=
+							    s->peer.rsa.e_len ||
+						    memcmp(s->cert->rsa.e,
+							   s->peer.rsa.e,
+							   s->peer.rsa.e_len) != 0) {
 							puts("RSA pin mismatch");
 							return -1;
 						}
@@ -1461,26 +1451,26 @@ int do_client_handshake(int conn, struct tlsSession *s, const char *host)
 
 				if (sa0 == 0x08 && sa1 == 0x07) {
 					/* ed25519 */
-					if (s->sign_alg != SIGN_ALG_ED25519 ||
+					if (s->peer.sign_alg != SIGN_ALG_ED25519 ||
 					    sig_len != 64) {
 						puts("Ed25519 scheme/key mismatch");
 						return -1;
 					}
 					if (ed25519_verify(sig_content, sig_pos,
-							   s->sign_pub,
+							   s->peer.sign_pub,
 							   &msg[mpos + 8]) < 0) {
 						puts("CertificateVerify FAILED");
 						return -1;
 					}
 				} else if (sa0 == 0x08 && sa1 == 0x04) {
 					/* rsa_pss_rsae_sha256 */
-					if (s->sign_alg !=
+					if (s->peer.sign_alg !=
 					    SIGN_ALG_RSA_PSS_SHA256) {
 						puts("RSA scheme/key mismatch");
 						return -1;
 					}
 					if (rsa_pss_sha256_verify(
-						    &s->rsa, sig_content,
+						    &s->peer.rsa, sig_content,
 						    sig_pos, &msg[mpos + 8],
 						    sig_len) < 0) {
 						puts("CertificateVerify FAILED");

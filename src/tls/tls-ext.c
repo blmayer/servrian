@@ -1,4 +1,5 @@
 #include "tls.h"
+#include <ctype.h>
 
 /*
  * TODO: Use an int to keep track of *msg
@@ -21,7 +22,7 @@ int parse_extensions(unsigned char *msg, struct tlsSession *session)
 		switch (ext_type) {
 		case 0:
 			puts("Reading SNI");
-			exts_len -= parse_server_name_ext(&msg);
+			exts_len -= parse_server_name_ext(&msg, session);
 			break;
 		case 10:
 			puts("Reading supported groups");
@@ -86,7 +87,8 @@ int parse_extensions(unsigned char *msg, struct tlsSession *session)
 	return 0;
 }
 
-short parse_server_name_ext(unsigned char **msg)
+/* Saves the first host name, lowercased, in session->sni. */
+short parse_server_name_ext(unsigned char **msg, struct tlsSession *session)
 {
 	/* Server name extension length */
 	short ext_len = *(*msg)++ << 8;
@@ -117,11 +119,15 @@ short parse_server_name_ext(unsigned char **msg)
 
 			printf("Host name len: %d\n", name_len);
 			list_len -= name_len;
-			while (name_len-- > 0) {
-				printf("%c", *(*msg)++);
+			if (!session->sni[0] &&
+			    name_len < (short)sizeof(session->sni)) {
+				for (int i = 0; i < name_len; i++)
+					session->sni[i] =
+						tolower((*msg)[i]);
+				session->sni[name_len] = 0;
+				printf("SNI: %s\n", session->sni);
 			}
-
-			puts("");
+			*msg += name_len;
 		}
 
 		/* Go to next item in list */

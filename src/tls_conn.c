@@ -1,17 +1,89 @@
 #include "tls_conn.h"
 #include "defs.h"
+#include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int g_is_tls = 0;
 struct tlsSession g_tls;
-char *g_cert_path = NULL;
-char *g_key_path = NULL;
+char *g_cert_dir = NULL;
+
+/*
+ * Certificates, one per domain, laid out like the sites: DIR/<domain>/
+ * holds fullchain.pem and privkey.pem (the certbot "live" layout). They
+ * are all loaded at startup; each handshake points the session at the
+ * one named by the client's SNI. A renewed certificate needs a restart.
+ */
+struct site_cert {
+	char name[256];
+	struct tls_cert cert;
+};
+
+static struct site_cert *certs;
+static int ncerts;
+
+int load_certs(const char *dir)
+{
+	struct dirent *e;
+	DIR *d = opendir(dir);
+
+	if (!d) {
+		perror(dir);
+		return -1;
+	}
+	while ((e = readdir(d))) {
+		char sub[PATH_MAX], cp[PATH_MAX], kp[PATH_MAX];
+		struct site_cert *c;
+		struct stat st;
+
+		if (e->d_name[0] == '.' ||
+		    strlen(e->d_name) >= sizeof(certs->name))
+			continue;
+		snprintf(sub, sizeof(sub), "%s/%s", dir, e->d_name);
+		if (stat(sub, &st) < 0 || !S_ISDIR(st.st_mode))
+			continue;
+		if (snprintf(cp, sizeof(cp), "%s/fullchain.pem", sub) >=
+			    (int)sizeof(cp) ||
+		    snprintf(kp, sizeof(kp), "%s/privkey.pem", sub) >=
+			    (int)sizeof(kp))
+			continue;
+		c = realloc(certs, (ncerts + 1) * sizeof(*certs));
+		if (!c)
+			break;
+		certs = c;
+		c = &certs[ncerts];
+		memset(c, 0, sizeof(*c));
+		if (load_certificate(cp, &c->cert) < 0 ||
+		    load_private_key(kp, &c->cert) < 0) {
+			printf("certs: skipped %s\n", e->d_name);
+			continue;
+		}
+		strcpy(c->name, e->d_name);
+		ncerts++;
+		printf("certs: %s\n", c->name);
+	}
+	closedir(d);
+	return ncerts ? 0 : -1;
+}
+
+/* Point s at the certificate named by its SNI. -1 if there is none. */
+static int use_cert(struct tlsSession *s, const struct site_cert *list, int n)
+{
+	for (int i = 0; i < n; i++) {
+		if (!strcmp(list[i].name, s->sni)) {
+			s->cert = &list[i].cert;
+			return 0;
+		}
+	}
+	return -1;
+}
 
 /* Leftover plaintext from the last TLS application record */
 static unsigned char tls_rbuf[16384];
@@ -45,9 +117,8 @@ int try_tls_handshake(int conn)
 	if (rec_hdr[0] != 0x16)
 		return 0;
 
-	if (!g_cert_path || !g_key_path) {
-		puts("TLS ClientHello seen but CERT/KEY not configured "
-		     "(set CERT and KEY env, or -c/-k)");
+	if (!ncerts) {
+		puts("TLS ClientHello seen but no certificates (-c DIR)");
 		return -1;
 	}
 
@@ -83,9 +154,11 @@ int try_tls_handshake(int conn)
 		return -1;
 	}
 
-	if (load_certificate(g_cert_path, &g_tls) < 0 ||
-	    load_private_key(g_key_path, &g_tls) < 0) {
-		puts("Failed to load TLS cert/key");
+	/* No certificate for that name (or no SNI): close, like a site
+	 * with no directory. ServerHello is already out, so no plain
+	 * alert can follow it. */
+	if (use_cert(&g_tls, certs, ncerts) < 0) {
+		printf("No certificate for \"%s\"\n", g_tls.sni);
 		return -1;
 	}
 
