@@ -47,9 +47,14 @@ struct tlsSession {
 	/* Transcript hash (running SHA-256 of handshake messages) */
 	unsigned char transcript[32];
 
-	/* Certificate data */
+	/* Certificate data. extra_certs holds later chain certs already
+	 * framed as TLS 1.3 CertificateEntry (3-byte len, DER, 2 zero
+	 * extension bytes).
+	 */
 	unsigned char cert_data[4096];
 	int cert_len;
+	unsigned char extra_certs[4096];
+	int extra_len;
 
 	/* Signing algorithm in use for this session */
 	int sign_alg; /* SIGN_ALG_* */

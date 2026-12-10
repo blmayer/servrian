@@ -359,36 +359,33 @@ short parse_key_share_ext(unsigned char **msg, struct tlsSession *session)
 		return ext_len + 2;
 	}
 
-	/* Size of key share */
-	short key_share_len = (body[0] << 8) | body[1];
-	printf("key share len: %d\n", key_share_len);
-
-	/* Curve type */
-	printf("%02x ", body[2]);
-	printf("%02x\n", body[3]);
-
-	/* Size of key */
-	short key_len = (body[4] << 8) | body[5];
-	printf("key len: %d\n", key_len);
-
-	/*
-	 * X25519 public keys are always 32 bytes. Refuse anything else
-	 * so a hostile ClientHello cannot smash past cli_public[32].
+	/* ClientHello key_share is a list. Browsers put a hybrid share
+	 * first and X25519 after it. Use the X25519 entry (group 0x001d).
 	 */
-	if (key_len != 32 || body + 6 + 32 > end) {
-		printf("Rejecting key_share with length %d (want 32)\n",
-		       key_len);
-		return ext_len + 2;
-	}
+	short list_len = (body[0] << 8) | body[1];
+	unsigned char *p = body + 2;
+	unsigned char *list_end = p + list_len;
+	int found = 0;
 
-	/* Save the key */
-	for (int i = 0; i < 32; i++) {
-		session->cli_public[i] = body[6 + i];
-		printf("%02x ", session->cli_public[i]);
-	}
-	puts("");
+	if (list_end > end)
+		list_end = end;
+	while (p + 4 <= list_end) {
+		unsigned short group = (p[0] << 8) | p[1];
+		unsigned short klen = (p[2] << 8) | p[3];
 
-	puts("Parsed key share extension");
+		p += 4;
+		if (klen < 0 || p + klen > list_end)
+			break;
+		if (group == 0x001d && klen == 32) {
+			memcpy(session->cli_public, p, 32);
+			found = 1;
+		}
+		p += klen;
+	}
+	if (!found)
+		puts("No X25519 key share");
+	else
+		puts("Parsed X25519 key share");
 	return ext_len + 2;
 }
 

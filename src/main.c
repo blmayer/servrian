@@ -3,6 +3,7 @@
 #include "tls_conn.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,31 +95,36 @@ int main(int argc, char *argv[]) {
 	hostuid = getuid();
 	hostgid = getgid();
 
-        /* Initiate a TCP socket */
-        server = socket(AF_INET, SOCK_STREAM, 0);
+        /* One IPv6 socket with V6ONLY off also accepts IPv4. */
+        server = socket(AF_INET6, SOCK_STREAM, 0);
         if (server < 0) {
                 perror("socket creation failed");
                 return 0;
         }
 
-        /* Make server reuse addresses */
         setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &(int){1}, sizeof(int));
+        int v6only = 0;
+        if (setsockopt(server, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
+                       sizeof(v6only)) < 0) {
+                perror("IPV6_V6ONLY");
+                close(server);
+                return 0;
+        }
 
-        /* The server attributes */
-        struct sockaddr_in serv, client;
-        serv.sin_family = AF_INET;
-        serv.sin_port = htons(portnum);
-        serv.sin_addr.s_addr = INADDR_ANY;
+        struct sockaddr_in6 serv;
+        memset(&serv, 0, sizeof(serv));
+        serv.sin6_family = AF_INET6;
+        serv.sin6_port = htons(portnum);
+        serv.sin6_addr = in6addr_any;
 
-        /* Bind the server to the address */
-        if (bind(server, (struct sockaddr *)&serv, 16) < 0) {
+        if (bind(server, (struct sockaddr *)&serv, sizeof(serv)) < 0) {
                 perror("bind failed");
                 close(server);
                 return 0;
         }
 
 	DEBUGF("running in debug mode\n");
-        printf("server is listening on port %d\n", portnum);
+        printf("server is listening on port %d (ipv6 and ipv4)\n", portnum);
 
         /* Now we listen */
         listen(server, 10);
@@ -126,10 +132,22 @@ int main(int argc, char *argv[]) {
         int conn;
 
         while (1) {
+                struct sockaddr_storage client;
+                char peer[INET6_ADDRSTRLEN];
+
                 /* Get the new connection */
                 cli_len = sizeof(client);
                 conn = accept(server, (struct sockaddr *)&client, &cli_len);
-		DEBUGF("got a connection from %s\n", inet_ntoa(client.sin_addr));
+                peer[0] = 0;
+                if (client.ss_family == AF_INET)
+                        inet_ntop(AF_INET,
+                                  &((struct sockaddr_in *)&client)->sin_addr,
+                                  peer, sizeof(peer));
+                else if (client.ss_family == AF_INET6)
+                        inet_ntop(AF_INET6,
+                                  &((struct sockaddr_in6 *)&client)->sin6_addr,
+                                  peer, sizeof(peer));
+		DEBUGF("got a connection from %s\n", peer);
 
                 /*  We got a connection! Check if it is OK */
                 if (conn < 0) {

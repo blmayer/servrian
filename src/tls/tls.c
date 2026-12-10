@@ -202,12 +202,12 @@ int send_server_hello(int conn, struct tlsSession *session)
 	server_hello_len += 1;		     // Compression method
 	server_hello_len += 2;		     // Extensions length indicator
 
-	/* Optional extensions */
+	/* Optional extensions. TLS 1.3 ServerHello may carry key_share
+	 * and supported_versions only. renegotiation_info is refused
+	 * by browsers.
+	 */
 	short ext_len = 6; // Supported versions len
 	ext_len += 40;     // Key share length
-	if (session->renegotiation_set) {
-		ext_len += 5;
-	}
 
 	/* Allocate the calculated length */
 	unsigned char server_hello_data[server_hello_len + ext_len];
@@ -260,11 +260,6 @@ int send_server_hello(int conn, struct tlsSession *session)
 
 	/* Supported versions ext */
 	offset += write_supported_versions_ext(&server_hello_data[offset]);
-
-	/* Renegotiation ext */
-	if (session->renegotiation_set) {
-		offset += write_renegotiation_ext(&server_hello_data[offset]);
-	}
 
 	puts("server hello bytes:");
 	for (int i = 0; i < server_hello_len + ext_len; i++) {
@@ -876,6 +871,39 @@ int load_certificate(const char *cert_path, struct tlsSession *s)
 				 s->cert_data, sizeof(s->cert_data));
 	printf("Loaded certificate: %d bytes DER\n", s->cert_len);
 
+	/* Rest of a fullchain file, sent after the leaf. */
+	s->extra_len = 0;
+	{
+		char *scan = end;
+
+		while ((start = strstr(scan, "-----BEGIN CERTIFICATE-----"))) {
+			unsigned char der[2048];
+			int der_len;
+
+			start = strchr(start, '\n');
+			if (!start)
+				break;
+			start++;
+			end = strstr(start, "-----END CERTIFICATE-----");
+			if (!end)
+				break;
+			der_len = b64_decode(start, end - start, der, sizeof(der));
+			if (der_len > 0 &&
+			    s->extra_len + 5 + der_len <= (int)sizeof(s->extra_certs)) {
+				s->extra_certs[s->extra_len++] = (der_len >> 16) & 0xff;
+				s->extra_certs[s->extra_len++] = (der_len >> 8) & 0xff;
+				s->extra_certs[s->extra_len++] = der_len & 0xff;
+				memcpy(s->extra_certs + s->extra_len, der, der_len);
+				s->extra_len += der_len;
+				s->extra_certs[s->extra_len++] = 0;
+				s->extra_certs[s->extra_len++] = 0;
+				printf("Loaded chain certificate: %d bytes DER\n",
+				       der_len);
+			}
+			scan = end;
+		}
+	}
+
 	/*
 	 * On the client, loading a cert means "I trust this key" (a pin).
 	 * Store the expected public key separately so the on-wire cert
@@ -999,19 +1027,19 @@ int do_server_handshake(int conn, struct tlsSession *s)
 		 * type(1) + length(3) + request_context_len(1) +
 		 * cert_list_len(3) + cert_entry: cert_len(3) + cert_data + ext_len(2)
 		 */
-		unsigned char cert_msg[4096 + 32];
+		unsigned char cert_msg[8192];
 		int pos = 0;
 
 		cert_msg[pos++] = 0x0b; /* certificate */
 		/* Handshake length */
-		int hs_len = 1 + 3 + 3 + s->cert_len + 2;
+		int hs_len = 1 + 3 + 3 + s->cert_len + 2 + s->extra_len;
 		cert_msg[pos++] = (hs_len >> 16) & 0xff;
 		cert_msg[pos++] = (hs_len >> 8) & 0xff;
 		cert_msg[pos++] = hs_len & 0xff;
 		/* Request context (empty for server) */
 		cert_msg[pos++] = 0;
 		/* Certificate list length */
-		int list_len = 3 + s->cert_len + 2;
+		int list_len = 3 + s->cert_len + 2 + s->extra_len;
 		cert_msg[pos++] = (list_len >> 16) & 0xff;
 		cert_msg[pos++] = (list_len >> 8) & 0xff;
 		cert_msg[pos++] = list_len & 0xff;
@@ -1025,6 +1053,11 @@ int do_server_handshake(int conn, struct tlsSession *s)
 		/* Extensions (empty) */
 		cert_msg[pos++] = 0;
 		cert_msg[pos++] = 0;
+		if (s->extra_len > 0 &&
+		    pos + s->extra_len <= (int)sizeof(cert_msg)) {
+			memcpy(cert_msg + pos, s->extra_certs, s->extra_len);
+			pos += s->extra_len;
+		}
 
 		transcript_append(s, cert_msg, pos);
 		tls_send_record(conn, s, 0x16, cert_msg, pos, 1);
